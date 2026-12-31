@@ -1,0 +1,75 @@
+name: signal-forwarder
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Only test the connections and post one TEST signal"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 * * * *"          # safety net: restarts the bot if the chain ever breaks
+
+permissions:
+  contents: read
+  actions: write                  # needed to start the next run
+
+concurrency:                      # never two copies at once (Telegram would cancel the session)
+  group: signal-forwarder
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 275
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Restore memory of what was already sent
+        uses: actions/cache/restore@v6
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Run the forwarder (about 4 hours)
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TG_CHATS: ${{ secrets.TG_CHATS }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          ADMINS_ONLY: ${{ vars.ADMINS_ONLY }}
+          EXTRA_SENDERS: ${{ secrets.EXTRA_SENDERS }}
+          FORWARD_UPDATES: ${{ vars.FORWARD_UPDATES }}
+          ENTRY_FROM: ${{ vars.ENTRY_FROM }}
+          DEFAULT_SYMBOL: ${{ vars.DEFAULT_SYMBOL }}
+          CHART_TF: ${{ vars.CHART_TF }}
+          MAX_AGE_MIN: ${{ vars.MAX_AGE_MIN }}
+          RUN_HOURS: "4"
+        run: python -u main.py ${{ inputs.test == true && '--test' || '' }}
+
+      - name: Save memory
+        if: always() && hashFiles('state.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Start the next run
+        if: success() && inputs.test != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # re-enabling resets GitHub's 60-day "no activity" switch-off for schedules
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/signals.yml/enable" || true
+          gh workflow run signals.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
